@@ -1,0 +1,23 @@
+[package]
+name = "ztop"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[features]
+default = ["nvidia"]
+# Enables NVML-based live stats for NVIDIA cards. Pulls in nvml-wrapper,
+# which dlopen's nvml.dll / libnvidia-ml.so at runtime.
+nvidia = ["dep:nvml-wrapper"]
+
+[dependencies]
+sysinfo = "0.30"
+ratatui = "0.27"
+crossterm = "0.27"
+wgpu = "0.20"
+nvml-wrapper = { version = "0.10", optional = true }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
