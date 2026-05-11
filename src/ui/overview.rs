@@ -217,7 +217,7 @@ fn draw_network(f: &mut Frame, app: &App, area: Rect) {
     .height(1);
 
     let mut sorted: Vec<_> = app.ifaces.values().collect();
-    sorted.sort_by(|a, b| (b.rx_speed + b.tx_speed).cmp(&(a.rx_speed + a.tx_speed)));
+    sorted.sort_by_key(|s| std::cmp::Reverse(s.rx_speed + s.tx_speed));
 
     let rows: Vec<Row> = sorted
         .iter()

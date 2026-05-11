@@ -64,22 +64,16 @@ fn handle_key(app: &mut App, k: KeyEvent) -> bool {
         KeyCode::Char('t') if no_mods => app.toggle_tree(),
         KeyCode::Char('c') if no_mods => app.cycle_category(),
 
-        KeyCode::F(9) | KeyCode::Char('k') => {
-            if app.selected_pid().is_some() {
-                app.mode = Mode::ConfirmKill;
-            }
+        KeyCode::F(9) | KeyCode::Char('k') if app.selected_pid().is_some() => {
+            app.mode = Mode::ConfirmKill;
         }
-        KeyCode::F(7) => {
-            if app.selected_pid().is_some() {
-                app.mode = Mode::RenicePrompt;
-                app.prompt_input.clear();
-            }
+        KeyCode::F(7) if app.selected_pid().is_some() => {
+            app.mode = Mode::RenicePrompt;
+            app.prompt_input.clear();
         }
-        KeyCode::F(8) => {
-            if app.selected_pid().is_some() {
-                app.mode = Mode::SignalPrompt;
-                app.prompt_input.clear();
-            }
+        KeyCode::F(8) if app.selected_pid().is_some() => {
+            app.mode = Mode::SignalPrompt;
+            app.prompt_input.clear();
         }
         _ => {}
     }

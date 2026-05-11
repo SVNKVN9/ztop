@@ -43,7 +43,7 @@ impl DiskState {
             })
             .collect();
         // Largest first; pseudo / zero-size mounts drop to the bottom.
-        rows.sort_by(|a, b| b.total.cmp(&a.total));
+        rows.sort_by_key(|r| std::cmp::Reverse(r.total));
         rows
     }
 }
