@@ -40,37 +40,78 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
 
 fn draw_cpu(f: &mut Frame, app: &App, area: Rect) {
     let cpus = app.sys.cpus();
-    let label_w: u16 = 8; // " all    " / " core 12"
-    // 2 border + label + 1 space + 2 brackets + 1 space + 7 percent
-    let bar_w = area
-        .width
-        .saturating_sub(2 + label_w + 1 + 2 + 1 + 7)
-        .max(4);
-
-    // How many cores can we fit? Use the remaining vertical space.
+    let n_meters = cpus.len() + 1; // +1 for the aggregate "all" bar
     let max_rows = area.height.saturating_sub(2) as usize;
+    let inner_w = area.width.saturating_sub(2);
+
+    // Choose column count htop-style: only multi-column when (a) the panel
+    // is too short to fit every core vertically AND (b) the panel is wide
+    // enough that each column can still render a useful bar.
+    const MIN_COL_W: u16 = 17; // 1 + 4 (label) + 1 + 2 (brackets) + 2 (bar) + 1 + 6 (percent)
+    let max_cols_by_width = (inner_w / MIN_COL_W).max(1) as usize;
+    let needed_cols = if max_rows == 0 {
+        1
+    } else {
+        n_meters.div_ceil(max_rows)
+    };
+    let cols = needed_cols.min(max_cols_by_width).max(1);
+
+    let per_col_w = inner_w / cols as u16;
+    // Long label "core 12" when there's room; compact "c12" otherwise.
+    let label_w: u16 = if per_col_w >= 23 { 8 } else { 4 };
+    let bar_w = per_col_w.saturating_sub(1 + label_w + 1 + 2 + 1 + 6).max(2);
+
     let global = app.sys.global_cpu_info().cpu_usage();
 
-    let mut lines: Vec<Line> = Vec::with_capacity(max_rows);
-    lines.push(meter("all", global, bar_w, true));
+    // Distribute meters column-major: fill column 0 top-to-bottom first,
+    // then column 1, etc. Matches the reading order people expect from htop.
+    let rows_per_col = n_meters.div_ceil(cols);
+    let displayable_rows = rows_per_col.min(max_rows);
 
-    for (i, c) in cpus.iter().enumerate() {
-        if lines.len() >= max_rows {
-            break;
+    let mut grid: Vec<Vec<Line<'static>>> = vec![Vec::with_capacity(displayable_rows); cols];
+    let mut hidden = 0usize;
+    for i in 0..n_meters {
+        let col = i / rows_per_col;
+        let row = i % rows_per_col;
+        if row >= displayable_rows {
+            hidden += 1;
+            continue;
         }
-        let label = format!("core {:>2}", i);
-        lines.push(meter(&label, c.cpu_usage(), bar_w, false));
+        let (text, pct, bold) = if i == 0 {
+            ("all".to_string(), global, true)
+        } else {
+            let n = i - 1;
+            let text = if label_w == 8 {
+                format!("core {:>2}", n)
+            } else {
+                format!("c{:>2}", n)
+            };
+            (text, cpus[n].cpu_usage(), false)
+        };
+        let padded = format!("{:<w$}", text, w = label_w as usize);
+        grid[col].push(meter(&padded, pct, bar_w, bold));
     }
 
-    if cpus.len() + 1 > max_rows && !lines.is_empty() {
-        // Note that some cores are hidden when the panel is short.
-        let hidden = cpus.len() + 1 - max_rows;
-        if let Some(last) = lines.last_mut() {
-            last.spans.push(Span::styled(
-                format!("  (+{} hidden)", hidden),
-                Style::default().fg(Color::DarkGray),
-            ));
+    // Stitch columns row-by-row. The leading space inside each meter doubles
+    // as the gutter between columns, so no extra spacing is needed here.
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(displayable_rows);
+    for r in 0..displayable_rows {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for col_lines in &grid {
+            if let Some(l) = col_lines.get(r) {
+                spans.extend(l.spans.iter().cloned());
+            }
         }
+        lines.push(Line::from(spans));
+    }
+
+    if hidden > 0
+        && let Some(last) = lines.last_mut()
+    {
+        last.spans.push(Span::styled(
+            format!("  (+{} hidden)", hidden),
+            Style::default().fg(Color::DarkGray),
+        ));
     }
 
     let p = Paragraph::new(lines).block(
@@ -94,7 +135,7 @@ fn meter(label: &str, pct: f32, width: u16, bold_label: bool) -> Line<'static> {
     };
     Line::from(vec![
         Span::raw(" "),
-        Span::styled(format!("{:<7}", label), label_style),
+        Span::styled(label.to_string(), label_style),
         Span::raw(" "),
         Span::styled("▕", Style::default().fg(Color::DarkGray)),
         Span::styled(fill, Style::default().fg(fill_color)),
