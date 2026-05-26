@@ -26,6 +26,29 @@ pub fn fmt_bytes(b: u64) -> String {
     }
 }
 
+// Compact "used / total <unit>" rendering — both numbers share the unit
+// of `total`. Used for tight panels (e.g. the GPU vram line) where the
+// padded fmt_bytes form (23 chars) doesn't fit.
+pub fn fmt_bytes_pair(used: u64, total: u64) -> String {
+    let (unit, divisor) = if total >= 1_099_511_627_776 {
+        ("TB", 1_099_511_627_776.0_f64)
+    } else if total >= 1_073_741_824 {
+        ("GB", 1_073_741_824.0)
+    } else if total >= 1_048_576 {
+        ("MB", 1_048_576.0)
+    } else if total >= 1_024 {
+        ("KB", 1_024.0)
+    } else {
+        return format!("{} / {} B", used, total);
+    };
+    format!(
+        "{:.1} / {:.1} {}",
+        used as f64 / divisor,
+        total as f64 / divisor,
+        unit
+    )
+}
+
 pub fn fmt_duration(d: Duration) -> String {
     let s = d.as_secs();
     let d_part = s / 86_400;

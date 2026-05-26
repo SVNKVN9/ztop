@@ -9,13 +9,18 @@ use ratatui::{
 use crate::{
     app::App,
     system::gpu::GpuRow,
-    util::{bar, fmt_bytes},
+    util::{bar, fmt_bytes_pair},
 };
 
 pub fn draw(f: &mut Frame, app: &App, area: Rect) {
     let snapshot = app.gpu.lock().map(|g| g.clone()).unwrap_or_default();
-    // 2 border + 14 label + 1 space + 2 brackets + 1 space + 7 percent
-    let bar_w = area.width.saturating_sub(27).max(4);
+    // vram is the widest line: leading + label + brackets + bar + space +
+    // "999.9 / 999.9 GB" (~16). Compute bar_w against that worst case so
+    // vram doesn't overflow the panel.
+    //
+    //   2 border + 1 leading + 6 label + 1 space + ▕ + ▏ + 1 space
+    //   + 16 bytes_pair = 28 chars of fixed overhead
+    let bar_w = area.width.saturating_sub(28).max(2);
     let interior_w = area.width.saturating_sub(4) as usize;
 
     let mut lines: Vec<Line> = Vec::new();
@@ -100,7 +105,7 @@ fn vram_line(g: &GpuRow, bar_w: u16) -> Line<'static> {
                 bracket_close(),
                 Span::raw(" "),
                 Span::styled(
-                    format!("{} / {}", fmt_bytes(used), fmt_bytes(total)),
+                    fmt_bytes_pair(used, total),
                     Style::default().fg(Color::White),
                 ),
             ])
@@ -121,11 +126,11 @@ fn temperature_line(g: &GpuRow) -> Line<'static> {
             };
             Line::from(vec![
                 Span::raw(" "),
-                label("temperature"),
+                label("temp"),
                 Span::styled(format!("{} °C", t), Style::default().fg(color)),
             ])
         }
-        None => na_line("temperature", unsupported_reason(g, "temperature")),
+        None => na_line("temp", unsupported_reason(g, "temperature")),
     }
 }
 
@@ -141,7 +146,7 @@ fn na_line(label_text: &str, reason: String) -> Line<'static> {
 }
 
 fn label(s: &str) -> Span<'static> {
-    Span::styled(format!("{:<14}", s), Style::default().fg(Color::DarkGray))
+    Span::styled(format!("{:<6}", s), Style::default().fg(Color::DarkGray))
 }
 
 fn bracket_open() -> Span<'static> {
@@ -165,15 +170,25 @@ fn level_color(pct: f32) -> Color {
 }
 
 fn unsupported_reason(g: &GpuRow, what: &str) -> String {
-    if !cfg!(feature = "nvidia") {
-        format!(
-            "{} needs NVIDIA + nvml (compiled without `nvidia` feature)",
-            what
-        )
-    } else if g.is_nvidia {
-        format!("{} unavailable (NVML init failed)", what)
+    if g.is_nvidia() {
+        if !cfg!(feature = "nvidia") {
+            format!(
+                "{} needs NVIDIA + nvml (compiled without `nvidia` feature)",
+                what
+            )
+        } else {
+            format!("{} unavailable (NVML init failed)", what)
+        }
+    } else if g.is_amd() {
+        if cfg!(target_os = "linux") {
+            format!("{} not exposed by amdgpu sysfs on this card/kernel", what)
+        } else {
+            format!("AMD {} only supported on Linux (amdgpu sysfs)", what)
+        }
+    } else if g.is_intel() {
+        format!("{} not supported for Intel GPUs", what)
     } else {
-        format!("{} only supported on NVIDIA via NVML", what)
+        format!("{} not supported for this vendor", what)
     }
 }
 

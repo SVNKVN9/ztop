@@ -6,10 +6,12 @@
 //      modern OS without a vendor-specific SDK. We get name, vendor,
 //      device type (discrete / integrated / virtual), and the backend
 //      that found it.
-//   2. `start_nvidia_poller()` is compiled in only when the `nvidia`
-//      feature is on (default). It uses NVML via nvml-wrapper to fill
-//      in usage, VRAM, and temperature for NVIDIA cards. NVML is the
-//      driver's own library — no subprocess, no PATH dependency.
+//   2. Background pollers fill in usage / VRAM / temperature per vendor:
+//        - `start_nvidia_poller()` — NVML via nvml-wrapper. Gated by the
+//          `nvidia` feature. Cross-platform.
+//        - `start_amd_poller()` — reads `/sys/class/drm/card*/device/`
+//          (gpu_busy_percent, mem_info_vram_*, hwmon temp). Linux only,
+//          no extra dependencies, always compiled on Linux.
 //
 // Anything we can't measure stays as `None`. The UI renders those as
 // `N/A` with a short reason.
@@ -17,19 +19,36 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-#[cfg(feature = "nvidia")]
+#[cfg(any(feature = "nvidia", target_os = "linux"))]
 use std::{thread, time::Duration};
+
+pub const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+pub const AMD_VENDOR_ID: u32 = 0x1002;
+pub const INTEL_VENDOR_ID: u32 = 0x8086;
 
 #[derive(Debug, Clone)]
 pub struct GpuRow {
     pub name: String,
     pub backend: String,
     pub device_type: String,
-    pub is_nvidia: bool,
+    pub vendor_id: u32,
+    pub device_id: u32,
     pub vram_total: Option<u64>,
     pub vram_used: Option<u64>,
     pub usage: Option<f32>,
     pub temperature_c: Option<u32>,
+}
+
+impl GpuRow {
+    pub fn is_nvidia(&self) -> bool {
+        self.vendor_id == NVIDIA_VENDOR_ID
+    }
+    pub fn is_amd(&self) -> bool {
+        self.vendor_id == AMD_VENDOR_ID
+    }
+    pub fn is_intel(&self) -> bool {
+        self.vendor_id == INTEL_VENDOR_ID
+    }
 }
 
 pub type GpuShared = Arc<Mutex<Vec<GpuRow>>>;
@@ -38,6 +57,8 @@ pub fn init() -> GpuShared {
     let shared = Arc::new(Mutex::new(detect()));
     #[cfg(feature = "nvidia")]
     start_nvidia_poller(shared.clone());
+    #[cfg(target_os = "linux")]
+    start_amd_poller(shared.clone());
     shared
 }
 
@@ -65,7 +86,8 @@ fn detect() -> Vec<GpuRow> {
             continue;
         }
         rows.push(GpuRow {
-            is_nvidia: info.vendor == NVIDIA_VENDOR_ID,
+            vendor_id: info.vendor,
+            device_id: info.device,
             name: info.name,
             backend: backend_label(info.backend).to_string(),
             device_type: device_type_label(info.device_type).to_string(),
@@ -77,8 +99,6 @@ fn detect() -> Vec<GpuRow> {
     }
     rows
 }
-
-const NVIDIA_VENDOR_ID: u32 = 0x10DE;
 
 fn device_type_label(t: wgpu::DeviceType) -> &'static str {
     match t {
@@ -159,7 +179,7 @@ fn merge_nvidia(rows: &mut [GpuRow], samples: Vec<NvidiaSample>) {
         let nlc = sample.name.to_ascii_lowercase();
 
         let by_name = rows.iter_mut().find(|r| {
-            r.is_nvidia
+            r.is_nvidia()
                 && (r.name.to_ascii_lowercase().contains(&nlc)
                     || nlc.contains(&r.name.to_ascii_lowercase()))
         });
@@ -167,7 +187,7 @@ fn merge_nvidia(rows: &mut [GpuRow], samples: Vec<NvidiaSample>) {
         let slot = match by_name {
             Some(s) => Some(s),
             None => {
-                let s = rows.iter_mut().filter(|r| r.is_nvidia).nth(nvidia_pos);
+                let s = rows.iter_mut().filter(|r| r.is_nvidia()).nth(nvidia_pos);
                 nvidia_pos += 1;
                 s
             }
@@ -180,5 +200,166 @@ fn merge_nvidia(rows: &mut [GpuRow], samples: Vec<NvidiaSample>) {
         }
         slot.usage = sample.usage;
         slot.temperature_c = sample.temp;
+    }
+}
+
+// --- AMD on Linux: read amdgpu sysfs --------------------------------------
+//
+// `/sys/class/drm/card{N}/device/` is the PCI device root for each card.
+// amdgpu exposes:
+//   - gpu_busy_percent              integer 0-100 (kernel ≥ 4.18)
+//   - mem_info_vram_total/used      bytes
+//   - hwmon/hwmon*/temp{N}_input    millidegrees Celsius
+//   - hwmon/hwmon*/temp{N}_label    "edge" / "junction" / "mem"
+//
+// We poll every 2 s like the NVML poller. iGPUs may not expose all
+// files; whatever is missing stays as None and the UI shows N/A.
+
+#[cfg(target_os = "linux")]
+fn start_amd_poller(shared: GpuShared) {
+    use std::path::Path;
+    if !Path::new("/sys/class/drm").exists() {
+        return;
+    }
+    thread::spawn(move || {
+        loop {
+            let samples = read_amd_sysfs();
+            if !samples.is_empty()
+                && let Ok(mut rows) = shared.lock()
+            {
+                merge_amd(&mut rows, samples);
+            }
+            thread::sleep(Duration::from_secs(2));
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+struct AmdSample {
+    device_id: u32,
+    vram: Option<(u64, u64)>,
+    usage: Option<f32>,
+    temp: Option<u32>,
+}
+
+#[cfg(target_os = "linux")]
+fn read_amd_sysfs() -> Vec<AmdSample> {
+    let mut out = Vec::new();
+    let Ok(drm) = std::fs::read_dir("/sys/class/drm") else {
+        return out;
+    };
+    for entry in drm.flatten() {
+        let fname = entry.file_name();
+        let name = fname.to_string_lossy();
+        // We only want primary card nodes ("card0", "card1", ...).
+        // Skip "card0-DP-1" (connector subdirs) and "renderD128".
+        if !name.starts_with("card") || name.contains('-') {
+            continue;
+        }
+        let suffix = &name[4..];
+        if suffix.is_empty() || !suffix.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+
+        let dev_path = entry.path().join("device");
+        if read_hex_id(&dev_path.join("vendor")) != Some(AMD_VENDOR_ID) {
+            continue;
+        }
+        let device_id = read_hex_id(&dev_path.join("device")).unwrap_or(0);
+
+        let usage = read_trimmed(&dev_path.join("gpu_busy_percent"))
+            .and_then(|s| s.parse::<u32>().ok())
+            .map(|v| v as f32);
+
+        let vram_total =
+            read_trimmed(&dev_path.join("mem_info_vram_total")).and_then(|s| s.parse::<u64>().ok());
+        let vram_used =
+            read_trimmed(&dev_path.join("mem_info_vram_used")).and_then(|s| s.parse::<u64>().ok());
+        let vram = match (vram_total, vram_used) {
+            (Some(t), Some(u)) => Some((t, u)),
+            _ => None,
+        };
+
+        let temp = read_amd_temp(&dev_path);
+
+        out.push(AmdSample {
+            device_id,
+            vram,
+            usage,
+            temp,
+        });
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn read_trimmed(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path).ok().map(|s| s.trim().into())
+}
+
+#[cfg(target_os = "linux")]
+fn read_hex_id(path: &std::path::Path) -> Option<u32> {
+    let s = read_trimmed(path)?;
+    let s = s.trim_start_matches("0x");
+    u32::from_str_radix(s, 16).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn read_amd_temp(dev_path: &std::path::Path) -> Option<u32> {
+    // Walk all hwmon* directories — amdgpu picks an arbitrary index.
+    // Prefer the sensor labeled "edge" (chip surface) over "junction"
+    // (hottest hotspot) or "mem" (VRAM); fall back to whichever temp1
+    // exists.
+    let entries = std::fs::read_dir(dev_path.join("hwmon")).ok()?;
+    let mut fallback: Option<u32> = None;
+    for entry in entries.flatten() {
+        let hwmon = entry.path();
+        for n in 1..=8 {
+            let value = read_trimmed(&hwmon.join(format!("temp{}_input", n)))
+                .and_then(|s| s.parse::<i64>().ok())
+                .map(|m_c| (m_c / 1000).max(0) as u32);
+            let Some(c) = value else { continue };
+            let label = read_trimmed(&hwmon.join(format!("temp{}_label", n)))
+                .map(|s| s.to_ascii_lowercase());
+            if label.as_deref() == Some("edge") {
+                return Some(c);
+            }
+            if fallback.is_none() {
+                fallback = Some(c);
+            }
+        }
+    }
+    fallback
+}
+
+#[cfg(target_os = "linux")]
+fn merge_amd(rows: &mut [GpuRow], samples: Vec<AmdSample>) {
+    // PCI device ID is unambiguous — wgpu reports the same 16-bit ID.
+    // If the wgpu side missed the card (e.g. Vulkan unavailable), fall
+    // back to nth-AMD-slot like the NVIDIA path.
+    let mut amd_pos = 0usize;
+    for sample in samples {
+        let by_id = rows
+            .iter_mut()
+            .find(|r| r.is_amd() && r.device_id == sample.device_id);
+        let slot = match by_id {
+            Some(s) => Some(s),
+            None => {
+                let s = rows.iter_mut().filter(|r| r.is_amd()).nth(amd_pos);
+                amd_pos += 1;
+                s
+            }
+        };
+        let Some(slot) = slot else { continue };
+        if let Some((total, used)) = sample.vram {
+            slot.vram_total = Some(total);
+            slot.vram_used = Some(used);
+        }
+        if let Some(u) = sample.usage {
+            slot.usage = Some(u);
+        }
+        if let Some(t) = sample.temp {
+            slot.temperature_c = Some(t);
+        }
     }
 }
